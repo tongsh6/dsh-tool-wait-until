@@ -1,6 +1,6 @@
 # wait_until 验收记录
 
-> 当前记录：**v1.4.0（2026-12-18，Asia/Shanghai）**。源码、测试通过、tag 与 npm 发布是不同事实，发布状态以对应工作流和 npm 实际记录为准。
+> 当前记录：**v1.4.0（2026-12-18，Asia/Shanghai）**。源码、测试通过、tag 与 npm 发布是不同事实，发布状态以对应工作流和 npm 实际记录为准。本次发布记录：tag `v1.4.0`、publish workflow [50296219318](https://github.com/tongsh6/dsh-tool-wait-until/actions/runs/50296219318) 成功，npm `latest=1.4.0`。
 >
 > **v1.4.0**：修复 `agent` 条件在 DSH 0.3.0-rc.4 上调用旧 `agentTeams.listMembers()` 立即失败的问题。新实现使用 `ctx.subagents.rootOf()` / `listDescendants()` 与 `ctx.agents.get(id).status`；`until:"failed"` 和 `agent_failed` 在不可观测失败的新宿主上明确返回 `unsupported`，默认 `fail_fast` 只保留 job 失败模式。
 >
@@ -37,13 +37,21 @@ ELECTRON_RUN_AS_NODE=1 "<DeepSeek Harness.exe>" --expose-internals \
 
 用户明确要求“安装到本机 Desktop 看看效果”后，使用 `plugin_manager` 将本机 Desktop profile 从 registry `1.3.0` 切换到工作树 `1.4.0`。同名 bundle 不能直接覆盖，按 `nextStep` 先 `remove_bundle`（`application: applied`），再 `install_bundle` `link:D:/github/dsh-tool-wait-until`（`application: applied`）。profile 依赖改为该链接，`node_modules/dsh-tool-wait-until` Junction 指向工作树；加载的 `package.json` 为 `version: 1.4.0`、`engines.dsh: >=0.3.0-rc.4 <0.4.0`，`index.js` 与仓库指纹一致。
 
-安装没有修改 `cordis.patch.yml`，bundle 总数仍为 22；由于先移除后安装，`dsh-tool-wait-until` 按管理器的常规行为移到 bundle 列表末尾。没有提交、推送或发布。
+安装没有修改 `cordis.patch.yml`，bundle 总数仍为 22；由于先移除后安装，`dsh-tool-wait-until` 按管理器的常规行为移到 bundle 列表末尾。安装当时尚未提交、推送或发布；随后已提交并完成发布，见下。
 
 | 实测项 | 结果 |
 | --- | --- |
 | 实时重载 | 当前 Desktop 会话立即可见的 wait-until 提示词改为新文案（包含完整路径、`inactive` 与 `agent_failed` 限制） |
 | 真实 subagent 等待 | 启动子代理 `waitprobe` 后调用 `wait_until({conditions:[{kind:"agent",target:"waitprobe",until:"inactive"}], timeout_sec:120, stall_after_sec:60, poll_interval_sec:0.25})`，返回 `completed`、耗时 3.4s、detail `waitprobe=inactive`；`list_agents` 显示 `waitprobe [inactive]` |
 | 不支持语义 | 对同一成员调用 `until:"failed"`，1ms 返回 `failed`，条件状态为 `unsupported`；原因说明当前 DSH 不提供 failed 并建议 `inactive` |
+
+### 1.4.0 GitHub 与 npm 发布记录（2026-12-18）
+
+- 提交 `04aac7965724e030f2445905c1c393a6a9cfd71b`（`fix(wait): 适配 DSH 0.3 子代理等待`）已推送到 `origin/main` 和特性分支。
+- `main` 测试工作流 [50295996392](https://github.com/tongsh6/dsh-tool-wait-until/actions/runs/50295996392) 成功，Node 20 / 22 / 24 三个 job 全部通过。
+- annotated tag `v1.4.0` 指向发布提交并已 push；publish 工作流 [50296219318](https://github.com/tongsh6/dsh-tool-wait-until/actions/runs/50296219318) 成功，通过 OIDC Trusted Publishing 发布。
+- npm registry 已确认 `dsh-tool-wait-until@1.4.0` 为 `latest`，`gitHead=04aac7965724e030f2445905c1c393a6a9cfd71b`，并带 SLSA provenance v1 attestation（`dist.attestations.url=https://registry.npmjs.org/-/npm/v1/attestations/dsh-tool-wait-until@1.4.0`）。
+- 本机 Desktop profile 仍通过 `link:` 使用工作树；npm 上的公开包也已可用。
 
 ## 1.2.0 历史验收
 
