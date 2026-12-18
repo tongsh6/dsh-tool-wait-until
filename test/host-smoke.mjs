@@ -10,8 +10,10 @@
  *     test/host-smoke.mjs --runtime-root "/path/to/app.asar/dsh"
  *
  * The runtime root must contain node_modules/@deepseek-ai. Nothing is installed.
- * All services are real. Fixtures are finite, unowned job producers and a no-op
- * bash tool body used to test the real guard pipeline without executing shell.
+ * Job、filesystem、tools、system prompt、session projection 使用真实实现。
+ * Fixtures are finite, unowned job producers and a no-op bash tool body.
+ * The agent-condition scenario registers explicitly labeled subagents/agents
+ * contract fixtures in the real Cordis Context; it is not a live subagent Session.
  * A controller is attached through the public JobRegistry API.
  */
 
@@ -126,8 +128,8 @@ async function main() {
     })
   }
 
-  async function invoke(args, signal = new AbortController().signal, name = 'wait_until') {
-    const batch = await ctx.tools.execute({
+  async function invoke(args, signal = new AbortController().signal, name = 'wait_until', agent = undefined) {
+    const input = {
       calls: [{
         type: 'tool-call',
         id: 'host-smoke-' + (++callSequence),
@@ -135,7 +137,9 @@ async function main() {
         arguments: JSON.stringify(args),
       }],
       signal,
-    })
+    }
+    if (agent !== undefined) input.agent = agent
+    const batch = await ctx.tools.execute(input)
     check(batch.results.length === 1, 'Native executor must return one correlated result')
     return batch.results[0].result
   }
@@ -155,9 +159,10 @@ async function main() {
     for (const [name, config] of [
       ['dsh-system-prompt', { includeHarnessIdentity: false, includeRuntimeContext: false }],
       ['dsh-tools', {}],
-      ['dsh-tool-executor-native', {}],
+      ['dsh-tool-registry-native', {}],
       ['dsh-jobs-local', {}],
       ['dsh-fs-local', {}],
+      ['dsh-session-data-persisted', {}],
       ['dsh-session-projection', {}],
       ['dsh-working-directory', { defaultDirectory: temporaryDirectory }],
     ]) {
@@ -175,11 +180,11 @@ async function main() {
       versions,
       services: ['systemPrompt', 'tools', 'jobs', 'fs', 'sessionProjections', 'workingDirectory']
         .map(name => ({ name, implementation: ctx.get(name).constructor.name })),
-      fixture_scope: 'unowned jobs; no Agent, Session, profile, model, or existing host connection',
+      fixture_scope: 'unowned jobs; real fs/tools/session services; subagents/agents contract fixtures; no profile, model, or existing host connection',
     }))
 
     await scenario('real plugin loading, schema registration, and Native argument validation', async () => {
-      const schema = ctx.tools.schemas().find(entry => entry.name === 'wait_until')
+      const schema = ctx.tools.getAll().find(entry => entry.name === 'wait_until')
       check(schema !== undefined, 'wait_until must be registered in the real tool registry')
       check(schema.parameters.required.includes('conditions'), 'Model schema must require conditions')
       check(tool.output.schema.properties.status.enum.includes('cancelled'), 'Output schema must include cancelled')
@@ -383,9 +388,67 @@ async function main() {
       check(value.conditions[0].detail.length > 0, 'Timeout must preserve a condition diagnostic')
     })
 
+    await scenario('real Context: current subagent catalog contract drives agent conditions', async () => {
+      // 服务夹具严格按 DSH 0.3.0-rc.4 的 subagents/agents 契约实现；
+      // 这不是实际 Agent Teams 会话，只验证插件在真实 Cordis 上下文中选择并调用当前接口。
+      const caller = { id: 'smoke-lead' }
+      const members = new Map([
+        ['smoke-worker', { id: 'smoke-worker', name: 'worker', status: 'running' }],
+        ['smoke-checker', { id: 'smoke-checker', name: 'checker', path: 'worker/checker', status: 'idle' }],
+      ])
+      ctx.provide('agents', {
+        get(id) {
+          return members.get(id) ?? undefined
+        },
+      })
+      ctx.provide('subagents', {
+        rootOf(actualCaller) {
+          if (actualCaller !== caller) throw new Error('rootOf received a different caller')
+          return { id: caller.id }
+        },
+        async listDescendants(rootId) {
+          if (rootId !== caller.id) throw new Error('listDescendants received an unexpected root')
+          return [...members.values()].map(member => ({
+            kind: 'child',
+            id: member.id,
+            mode: 'continuable',
+            label: member.name,
+            name: member.name,
+            path: member.path ?? member.name,
+            parentId: caller.id,
+            depth: member.path === undefined ? 1 : 2,
+            activity: member.status === 'running' ? 'running' : 'inactive',
+            hasChildren: false,
+          }))
+        },
+      })
+      setTimeout(() => { members.get('smoke-worker').status = 'idle' }, 150)
+      const inactive = valueOf(await invoke({
+        conditions: [
+          { kind: 'agent', target: 'worker', until: 'inactive' },
+          { kind: 'agent', target: 'worker/checker' },
+        ],
+        timeout_sec: 2,
+        poll_interval_sec: 0.2,
+        stall_after_sec: 0,
+      }, undefined, 'wait_until', caller))
+      check(inactive.status === 'completed', 'The live catalog and agents registry must drive inactive wait_all: ' + JSON.stringify(inactive))
+      check(inactive.conditions.every(row => row.state === 'satisfied'), 'Both agent rows must be satisfied')
+      check(inactive.conditions[0].detail.includes('worker=inactive'), 'The agent snapshot must reflect the live status transition')
+
+      const unsupported = valueOf(await invoke({
+        conditions: [{ kind: 'agent', target: 'worker', until: 'failed' }],
+        timeout_sec: 1,
+        poll_interval_sec: 0.2,
+      }, undefined, 'wait_until', caller))
+      check(unsupported.status === 'failed', 'until:failed must fail explicitly on the current host')
+      check(unsupported.conditions[0].state === 'unsupported', 'until:failed must remain marked unsupported')
+      check(unsupported.failure_reason.includes('不支持'), 'The unsupported failure must explain why')
+    })
+
     await scenario('plugin disposal removes its real registry contribution', async () => {
       await pluginFiber.dispose()
-      check(!ctx.tools.schemas().some(entry => entry.name === 'wait_until'), 'Disposal must unregister wait_until')
+      check(!ctx.tools.getAll().some(entry => entry.name === 'wait_until'), 'Disposal must unregister wait_until')
       jobsBeforeDispose = ctx.jobs.list().map(job => ({ id: job.id, status: job.status }))
       check(jobsBeforeDispose.every(job => ['completed', 'failed', 'killed'].includes(job.status)),
         'No producer may remain running before Context disposal')
@@ -408,7 +471,7 @@ async function main() {
     live_jobs_before_dispose: jobsBeforeDispose.filter(job => !['completed', 'failed', 'killed'].includes(job.status)).length,
     not_covered: [
       'model behavior or token savings',
-      'Agent Teams and owned-job/session authorization',
+      'real Agent Teams/subagent Sessions, subagent persistence and owned-job/session authorization',
       'running Desktop profile installation, module caching, or hot reload',
     ],
   }))

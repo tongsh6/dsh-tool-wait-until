@@ -5,15 +5,15 @@
 [![Listed on dsh-plugin.org](https://dsh-plugin.org/badges/listed.svg)](https://dsh-plugin.org/plugins/tongsh6/dsh-tool-wait-until)
 [![DSH Plugin Hub: listed](https://dshpluginhub.ai/badges/plugins/dsh-tool-wait-until.svg)](https://dshpluginhub.ai/plugins/dsh-tool-wait-until)
 
-> **版本说明**：本说明对应 **v1.3.0**。相对 v1.2.0 新增 `match: 'all' | 'any'`（默认 all，向后兼容），并让首轮早期失败返回完整的条件快照。功能契约、实测环境与验证边界见 [验收记录](docs/acceptance.md)；发布状态以对应 tag 工作流和 npm 版本实际记录为准。
+> **版本说明**：本说明对应 **v1.4.0**。相对 v1.3.0，修复 `agent` 条件仍调用已移除的 `agentTeams.listMembers` 而立即失败的问题，改用当前 DSH 的 `ctx.subagents.listDescendants()` 与 `ctx.agents` 实时状态；不再支持的 `agent_failed` / `until:"failed"` 会明确返回 `unsupported`。功能契约、实测环境与验证边界见 [验收记录](docs/acceptance.md)；发布状态以对应 tag 工作流和 npm 版本实际记录为准。
 
-**Condition-based waiting for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh).** The `wait_until` tool waits for jobs, teammates, files and log matches, then returns structured evidence for the next decision. Job events wake the wait immediately; file, log and teammate conditions are sampled at `poll_interval_sec` (default 2s).
+**Condition-based waiting for [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) (dsh).** The `wait_until` tool waits for jobs, subagent-tree members, files and log matches, then returns structured evidence for the next decision. Job events wake the wait immediately; file, log and agent conditions are sampled at `poll_interval_sec` (default 2s).
 
 ```sh
 dsh plugin --profile web add dsh-tool-wait-until
 ```
 
-Declared compatibility: **Node >=20**, **dsh >=0.2.1-rc.1 <0.3.0**. An independent real-core-service smoke test passed on dsh **0.2.2-rc.3**. The declared range is not proof that every host release was tested; exact coverage is recorded in [acceptance](docs/acceptance.md).
+Declared compatibility: **Node >=20**, **dsh >=0.3.0-rc.4 <0.4.0**. The tested release is dsh **0.3.0-rc.4** (Node 24.22.3, Cordis 4.2.1): unit regression passed, and an independent real-core-service smoke test passed in the installed runtime, including agent conditions over a contract fixture in a real Cordis context. The declared range is not proof that every host release was tested; exact coverage is recorded in [acceptance](docs/acceptance.md).
 
 - **Structured results**: `completed` / `failed` / `stalled` / `timeout` / `cancelled`, with condition snapshots, elapsed time and relevant output.
 - **Useful defaults**: calls containing a job use a 300s timeout and a 180s group stall window; other calls use a 60s timeout with stall detection disabled unless requested.
@@ -30,7 +30,7 @@ Declared compatibility: **Node >=20**, **dsh >=0.2.1-rc.1 <0.3.0**. An independe
 | 等待场景 | 本插件提供的行为 |
 | --- | --- |
 | 后台作业结束或失败 | 作业事件唤醒，按指定 fail-fast 模式判断失败 |
-| 等 teammate | 返回成员状态快照，区分观察到的状态变化与任务是否成功 |
+| 等子代理成员 | 返回 `running` / `inactive` 成员快照；`inactive` 不等于任务成功，`status_changed` 只观察变化 |
 | 等文件或日志 | 按间隔采样，不需要模型反复调用 bash 查询 |
 | 连续没有可见进展 | 达到整组 stall 窗口后返回 `stalled`，供调用方判断 |
 | 观察失败或等待超时 | 保留错误证据；正常观察超时才提供建议等待窗口 |
@@ -88,11 +88,13 @@ wait_until({
 | kind | 必填 | until | 判定与保留方式 |
 | --- | --- | --- | --- |
 | `job` | `id` | `settled`（默认）/ `failed` | 当前作业已结束（含失败）或已失败；是否提前报失败由 fail-fast 控制 |
-| `agent` | — | `inactive`（默认）/ `failed` / `status_changed` | 空闲/失败按当前成员状态判断；`status_changed` 在本次调用中观察到变化后锁存 |
+| `agent` | — | `inactive`（默认）/ `status_changed` | `inactive` 表示成员当前没有活跃 turn；`status_changed` 在本次调用中观察到变化后锁存。当前宿主不再提供 `failed`，传入会明确返回 `unsupported` |
 | `file` | `path` | `exists`（默认）/ `changed` | `exists` 按当前存在性判断；`changed` 要求当前存在且版本不同于首轮，首轮缺失后的首次出现也算变化 |
 | `log` | `path`, `matches` | `matches` | 尾部或新增内容命中正则后，在本次调用内锁存，不要求与其它条件同轮命中 |
 
-`agent.target` 省略时观察除调用方以外的成员；没有 Agent Teams 服务时立即返回 `failed` 并说明原因。
+`agent` 条件通过当前 DSH 的 `ctx.subagents.rootOf(caller)` 与 `ctx.subagents.listDescendants(root.id)` 枚举成员，再用 `ctx.agents.get(id).status` 区分 `running`（原始值 `running`）与 `inactive`（原始值 `idle` 或未加载）。成员名与 `list_agents` 一致：根成员是 `lead`，后代是完整路径（如 `reviewer/checker`），无路径时使用 Session id。
+
+`agent.target` 省略时观察当前树中除调用方以外的 continuable 成员；one-shot 与 external 成员不参与。缺少 `subagents` / `agents` 服务、目标不存在、目标分支或整树目录不可读时，立即返回 `failed` 并保留原因；省略 `target` 且目录含不可读分支时也不会把未知成员当作空闲。`inactive` 只表示没有 turn 在执行，不表示任务完成或成功，需另查成员结果或日志。
 
 ### 默认等待策略
 
@@ -108,9 +110,9 @@ wait_until({
 
 ### fail_fast 模式
 
-- `true`（默认）：`job_failed` + `job_killed` + `agent_failed`。
+- `true`（默认）：`job_failed` + `job_killed`。当前 DSH 不再提供子代理失败状态，默认不再包含 `agent_failed`。
 - `false` 或 `[]`：关闭目标失败的提前返回；无法继续观察的错误仍会返回失败。
-- 数组：只启用指定的 `job_failed` / `job_killed` / `exit_code_nonzero` / `agent_failed` / `stderr_matches:/re/` / `output_matches:/re/`。
+- 数组：只启用指定的 `job_failed` / `job_killed` / `exit_code_nonzero` / `stderr_matches:/re/` / `output_matches:/re/`。`agent_failed` 仍可被解析用于迁移提示，但在 agent 条件中会立即返回 `failed`、该行状态为 `unsupported` 且原因明确说明不支持。
 
 `job_failed` 根据真实作业状态和已记录的非零退出码判断，不把普通日志里的 `EXIT=N` 当作默认失败证据。**只有显式选择 `exit_code_nonzero` 时**，才在没有真实退出码的情况下读取独占完整行的 `EXIT=N` 标记；任一完整非零标记可触发失败，真实退出码优先。
 
@@ -118,14 +120,14 @@ wait_until({
 
 ## 观察、取消与边界
 
-- job 条件订阅 `jobs.events`；文件、日志和队友按采样间隔检查。
+- job 条件订阅 `jobs.events`；文件、日志和 agent 条件按采样间隔检查。
 - 启用 job 相关 fail-fast 时，监视与初扫在工作目录解析前建立，事件通知后复查真实 job 状态，并按采样间隔独立复查。即使工作目录或文件 I/O 挂起，已确认的 job 失败也可结束本次等待；失败观察不消费正常进展状态，不重启挂起 I/O，也不停止底层 I/O 或目标任务。`false`、`[]` 或仅 `agent_failed` 不会因此升级为 job fail-fast。
-- 取消信号与总 deadline 覆盖工作目录解析和异步观察 I/O。插件返回 `cancelled` / `timeout` 表示本次等待结束，不承诺底层 I/O 或目标任务已停止。本机 DSH 0.2.2-rc.3 的 Native executor 会将 caller abort 包装成 `isError: true`、`error.info.code: ABORTED`；不能假设每个宿主外层都直接返回插件的 `cancelled` 对象。
+- 取消信号与总 deadline 覆盖工作目录解析和异步观察 I/O。插件返回 `cancelled` / `timeout` 表示本次等待结束，不承诺底层 I/O 或目标任务已停止。本机 DSH 0.3.0-rc.4 的 Native tool registry 仍会将 caller abort 包装成 `isError: true`、`error.info.code: ABORTED`；不能假设每个宿主外层都直接返回插件的 `cancelled` 对象。
 - 权限、无效路径等确定性读取错误返回 `failed`；可恢复错误保留在 `conditions[].detail` 中供后续观察和最终判断。
 - 日志支持同尺寸且版本变化的覆盖、缩小和观察到的删除后重建；正常追加继续按有界窗口读取。首次出现和删除也作为可见进展。
 - 仅靠文件版本与尺寸，不能保证区分同一轮询间隙内“替换成更大的文件”和“原文件正常追加”。
 - 日志按字节窗口读取，多字节字符跨窗口时可能出现替换符；匹配复杂非 ASCII 内容时需要考虑这个限制。
-- agent 的进展信号来自成员状态和 diagnostics，无法证明其内部每一步工作是否推进；长任务状态不变不等于卡死。
+- agent 的进展信号只来自成员 `running` / `inactive` 状态变化，无法证明其内部每一步工作是否推进；长任务状态不变不等于卡死。当前宿主不提供 `agent_failed` 或旧的成员 `diagnostics` 字段。
 - `match: 'any'` 的 `completed` 只表示“至少一个条件满足”，其余条件可能仍在运行或已失败；调用方必须读取 `conditions` 才能判断整体状态。
 - 早期失败可能在工作目录解析前返回：此时 job 条件仍用已建立的探针补齐快照，file / log / agent 条件标注为“未开始观察”，不会显示 `conditions[N]` 占位。
 - 宿主未提供可解析退出码时，作业结束仍按“已结束”处理，但 detail 会标注“未报告退出码，按已结束处理”，避免把无信号当成成功信号。
@@ -179,9 +181,9 @@ docs/                      验收与历史基线，不发布到 npm
 node test/unit.mjs
 ```
 
-覆盖目标失败、fail-fast 选择、退出标记边界、事件锁存、取消和挂起 I/O 的 deadline、混合挂起 I/O 中的 job 提前失败、初扫、清理、整组 stall、文件与日志变化、错误证据、有限 guard 词法，以及 `match: 'all' | 'any'` 的判定、首轮早期失败的快照完整性与无退出码标注。当前 mock 单测为 51 个用例、820 条断言；断言数以当次 `node test/unit.mjs` 输出为准。1.2.0 的历史记录见 [验收记录](docs/acceptance.md)。
+覆盖目标失败、fail-fast 选择、退出标记边界、事件锁存、取消和挂起 I/O 的 deadline、混合挂起 I/O 中的 job 提前失败、初扫、清理、整组 stall、文件与日志变化、错误证据、有限 guard 词法、`match: 'all' | 'any'` 的判定、首轮早期失败的快照完整性与无退出码标注，以及当前 DSH 的 agent 目录与实时状态适配、不可观测失败语义。当前 mock 单测为 50 个用例、847 条断言；断言数以当次 `node test/unit.mjs` 输出为准。1.2.0 与 1.3.0 的历史记录见 [验收记录](docs/acceptance.md)。
 
-独立宿主核心服务验证入口为 `test/host-smoke.mjs --runtime-root <DSH根目录>`，根目录应包含 `node_modules/@deepseek-ai`。本机 DSH 0.2.2-rc.3 的实际 Electron Node 命令、真实服务与测试夹具的边界，以及通过结果均记录在验收文档中；没有用该结果声称完整 Desktop、Agent Teams 或模型行为已经通过。
+独立宿主核心服务验证入口为 `test/host-smoke.mjs --runtime-root <DSH根目录>`，根目录应包含 `node_modules/@deepseek-ai`。本机 DSH 0.3.0-rc.4 的实际 Electron Node 命令、真实服务与测试夹具的边界，以及通过结果均记录在验收文档中；没有用该结果声称完整 Desktop、真实 Agent Teams / subagent 会话或模型行为已经通过。其中 job、filesystem、tools 等核心服务为真实实现，agent 场景在真实 Cordis Context 中用按 0.3.0-rc.4 契约编写的 `subagents` / `agents` 夹具验证插件调用。
 
 `.github/workflows/test.yml` 在 pull request 和 push 到 `main` 时使用 Node 20 / 22 / 24 运行同一单测，不安装 npm 依赖、不使用发布凭据。设置了任务限时和同分支重复运行取消。真实宿主核心服务验证的环境、命令和结果单独记录，不用 mock 单测代替。
 
@@ -195,7 +197,7 @@ tag 发布仍保留 `.github/workflows/publish.yml` 的单测、版本一致性�
 dsh plugin --profile web add dsh-tool-wait-until
 ```
 
-桌面应用也可以从插件管理器安装。声明的 DSH 范围为 `>=0.2.1-rc.1 <0.3.0`；本版本的实测范围以验收记录为准。
+桌面应用也可以从插件管理器安装。声明的 DSH 范围为 `>=0.3.0-rc.4 <0.4.0`；本版本的实测范围以验收记录为准。
 
 本地源码使用链接方式安装：
 

@@ -166,17 +166,55 @@ function createMockFs() {
   }
 }
 
-function createMockTeams(members) {
+function createMockAgentServices(members, rootId = 'session-1') {
+  const records = members.map((member) => ({ ...member }))
+  const recordOf = (id) => records.find((member) => member.id === id)
   return {
-    listMembers() {
-      return members.map((member) => ({ id: member.id, name: member.name, role: member.role ?? 'teammate', status: member.status, diagnostics: member.diagnostics ?? [] }))
+    agents: {
+      get(id) {
+        const member = recordOf(id)
+        return member === undefined ? undefined : { id: member.id, status: member.status }
+      },
+    },
+    subagents: {
+      rootOf(caller) {
+        if (caller === undefined) throw new Error('list subagents requires a calling agent')
+        return { id: rootId }
+      },
+      async listDescendants(id) {
+        if (id !== rootId) throw new Error(`未知的模拟子代理树根 ${id}`)
+        return records.filter((member) => member.id !== rootId).map((member) => {
+          if (member.diagnostic !== undefined) {
+            return { kind: 'diagnostic', id: member.id, path: member.name, reason: member.diagnostic, parentId: rootId, depth: 1 }
+          }
+          const name = member.name
+          const path = member.path ?? name
+          return {
+            kind: 'child',
+            id: member.id,
+            mode: member.mode ?? 'continuable',
+            label: `mock ${name}`,
+            ...(name === undefined ? {} : { name }),
+            ...(path === undefined ? {} : { path }),
+            parentId: rootId,
+            depth: 1,
+            activity: member.activity ?? (member.status === 'running' ? 'running' : 'inactive'),
+            hasChildren: false,
+          }
+        })
+      },
+    },
+    setStatus(id, status) {
+      const member = recordOf(id)
+      if (member === undefined) throw new Error(`未知的模拟成员 ${id}`)
+      member.status = status
     },
   }
 }
 
 /**
  * 组装一个最小 Cordis 上下文，跑 apply 并捕获注册结果。
- * @param {object} options - { jobs, fs, teams, cwd }。
+ * @param {object} options - { jobs, fs, subagents, agents, cwd }。
  * @returns {{tool: object, guards: Function[], sections: object[]}}
  */
 function createHarness(options = {}) {
@@ -198,7 +236,8 @@ function createHarness(options = {}) {
       }
       if (service === 'workingDirectory') return options.workingDirectory ?? { ensure: async () => options.cwd ?? '/tmp' }
       if (service === 'fs') return options.fs
-      if (service === 'agentTeams') return options.teams
+      if (service === 'subagents') return options.subagents
+      if (service === 'agents') return options.agents
       return undefined
     },
     effect(fn) {
@@ -653,8 +692,11 @@ async function testLogPresenceChangesResetStall() {
 }
 
 async function testAgentStallSemantics() {
-  const teams = createMockTeams([{ id: 'worker', name: 'worker', status: 'running' }])
-  const harness = createHarness({ jobs: createMockJobs(), teams })
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'running' },
+  ])
+  const harness = createHarness({ jobs: createMockJobs(), ...agentServices })
   const { result, elapsedMs } = await runWaitUntil(harness, {
     conditions: [{ kind: 'agent', target: 'worker', until: 'inactive' }],
     stall_after_sec: 5,
@@ -760,14 +802,12 @@ async function testLogMatchesNewContent() {
 }
 
 async function testAgentInactive() {
-  const teams = createMockTeams([{ id: 'session-1', name: 'lead', role: 'lead', status: 'running' }, { id: 'session-2', name: 'worker', status: 'running' }])
-  const harness = createHarness({ teams })
-  setTimeout(() => {
-    teams.listMembers = () => [
-      { id: 'session-1', name: 'lead', role: 'lead', status: 'running', diagnostics: [] },
-      { id: 'session-2', name: 'worker', role: 'teammate', status: 'inactive', diagnostics: [] },
-    ]
-  }, 150)
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'running' },
+  ])
+  const harness = createHarness(agentServices)
+  setTimeout(() => agentServices.setStatus('worker', 'idle'), 150)
   const { result } = await runWaitUntil(harness, {
     conditions: [{ kind: 'agent', target: 'worker', until: 'inactive' }],
     timeout_sec: 5,
@@ -777,24 +817,22 @@ async function testAgentInactive() {
   equal(result.status, 'completed', '队友空闲：status 应为 completed')
 }
 
-async function testAgentFailed() {
-  const teams = createMockTeams([{ id: 'session-1', name: 'lead', role: 'lead', status: 'running' }, { id: 'session-2', name: 'worker', status: 'running' }])
-  const harness = createHarness({ teams })
-  setTimeout(() => {
-    teams.listMembers = () => [
-      { id: 'session-1', name: 'lead', role: 'lead', status: 'running', diagnostics: [] },
-      { id: 'session-2', name: 'worker', role: 'teammate', status: 'failed', diagnostics: ['model request failed'] },
-    ]
-  }, 150)
-  const { result } = await runWaitUntil(harness, {
-    conditions: [{ kind: 'agent', target: 'worker', until: 'inactive' }],
-    fail_fast: true,
+async function testAgentFailedIsUnsupported() {
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'running' },
+  ])
+  const { result, elapsedMs } = await runWaitUntil(createHarness(agentServices), {
+    conditions: [{ kind: 'agent', target: 'worker', until: 'failed' }],
     timeout_sec: 5,
     poll_interval_sec: 0.25,
   })
-  assertShape(result, '队友失败')
-  equal(result.status, 'failed', '队友失败：fail_fast 应立即 failed')
-  check(result.failure_reason.includes('worker'), '队友失败：failure_reason 应点名成员')
+  assertShape(result, '队友 failed 不支持')
+  equal(result.status, 'failed', '队友 failed：应明确返回 failed，不能误报成功或等到超时')
+  equal(result.conditions[0].state, 'unsupported', '队友 failed：条件状态应为 unsupported')
+  check(result.failure_reason.includes('不支持') && result.failure_reason.includes('inactive'),
+    '队友 failed：原因应说明不支持并指向 inactive', result.failure_reason)
+  check(elapsedMs < 1000, '队友 failed：应立即说明不支持', `实际 ${elapsedMs}ms`)
 }
 
 
@@ -828,16 +866,19 @@ async function testLogMatchPersistsUntilOtherConditionsComplete() {
 
 async function testAgentChangesCanCompleteOnDifferentPolls() {
   let samples = 0
-  const teams = {
-    listMembers() {
-      samples += 1
-      return [
-        { id: 'worker-a', name: 'worker-a', status: samples >= 3 ? 'inactive' : 'running', diagnostics: [] },
-        { id: 'worker-b', name: 'worker-b', status: samples >= 5 ? 'inactive' : 'running', diagnostics: [] },
-      ]
-    },
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker-a', name: 'worker-a', status: 'running' },
+    { id: 'worker-b', name: 'worker-b', status: 'running' },
+  ])
+  const listDescendants = agentServices.subagents.listDescendants
+  agentServices.subagents.listDescendants = async (...args) => {
+    samples += 1
+    if (samples >= 3) agentServices.setStatus('worker-a', 'idle')
+    if (samples >= 5) agentServices.setStatus('worker-b', 'idle')
+    return await listDescendants(...args)
   }
-  const { result } = await runWaitUntil(createHarness({ teams }), {
+  const { result } = await runWaitUntil(createHarness(agentServices), {
     conditions: [
       { kind: 'agent', target: 'worker-a', until: 'status_changed' },
       { kind: 'agent', target: 'worker-b', until: 'status_changed' },
@@ -847,6 +888,62 @@ async function testAgentChangesCanCompleteOnDifferentPolls() {
   })
   equal(result.status, 'completed', '队友变化事件：先后发生的变化都应计入 wait_all')
   equal(result.matched.length, 2, '队友变化事件：返回应保留两个已观察到的变化')
+}
+
+async function testAgentUsesCurrentSubagentCatalog() {
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'idle', activity: 'running' },
+    { id: 'checker', name: 'checker', path: 'worker/checker', status: 'idle' },
+    { id: 'one-shot', name: 'one-shot', status: 'running', mode: 'one-shot' },
+  ])
+  const harness = createHarness(agentServices)
+  const nested = await runWaitUntil(harness, {
+    conditions: [{ kind: 'agent', target: 'worker/checker', until: 'inactive' }],
+    timeout_sec: 1,
+    poll_interval_sec: 0.25,
+  })
+  assertShape(nested.result, '新版子代理目录：完整路径')
+  equal(nested.result.status, 'completed', '新版子代理目录：按 list_agents 的完整路径匹配成员')
+  check(nested.result.conditions[0].detail.includes('worker/checker=inactive'),
+    '新版子代理目录：应使用 agents 的实时状态而非过期 activity', nested.result.conditions[0].detail)
+
+  const allPeers = await runWaitUntil(harness, {
+    conditions: [{ kind: 'agent' }],
+    timeout_sec: 1,
+    poll_interval_sec: 0.25,
+  })
+  assertShape(allPeers.result, '新版子代理目录：省略 target')
+  equal(allPeers.result.status, 'completed', '新版子代理目录：省略 target 时只观察可发现的其它 continuable 成员')
+  check(allPeers.result.conditions[0].detail.includes('worker=inactive') &&
+    allPeers.result.conditions[0].detail.includes('worker/checker=inactive'),
+    '新版子代理目录：快照应列出被观察成员状态', allPeers.result.conditions[0].detail)
+}
+
+async function testAgentCatalogDiagnostic() {
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'idle' },
+    { id: 'broken', name: 'broken', diagnostic: 'corrupt' },
+  ])
+  const targeted = await runWaitUntil(createHarness(agentServices), {
+    conditions: [{ kind: 'agent', target: 'broken' }],
+    timeout_sec: 1,
+    poll_interval_sec: 0.25,
+  })
+  equal(targeted.result.status, 'failed', '子代理目录诊断：目标分支不可读应失败')
+  equal(targeted.result.conditions[0].state, 'error', '子代理目录诊断：应保留 error 状态')
+  check(targeted.result.failure_reason.includes('corrupt'),
+    '子代理目录诊断：原因应保留宿主诊断', targeted.result.failure_reason)
+
+  const allPeers = await runWaitUntil(createHarness(agentServices), {
+    conditions: [{ kind: 'agent' }],
+    timeout_sec: 1,
+    poll_interval_sec: 0.25,
+  })
+  equal(allPeers.result.status, 'failed', '子代理目录诊断：省略 target 时不能忽略不可读分支')
+  check(allPeers.result.failure_reason.includes('broken'),
+    '子代理目录诊断：整体快照应点名不可读分支', allPeers.result.failure_reason)
 }
 
 async function testFileExistsIsResampledAfterOtherEvents() {
@@ -1091,7 +1188,12 @@ async function testMixedInitialJobFailurePrecedesCwd() {
     { kind: 'job', id: fixture.jobId },
     { kind: 'agent', target: 'worker' },
   ]
-  fixture.teams = createMockTeams([{ id: 'worker-id', name: 'worker', status: 'working' }])
+  const agentServices = createMockAgentServices([
+    { id: 'session-1', name: 'lead', status: 'running' },
+    { id: 'worker', name: 'worker', status: 'running' },
+  ])
+  fixture.subagents = agentServices.subagents
+  fixture.agents = agentServices.agents
   fixture.fail()
   const controller = new AbortController()
   const execution = runWaitUntil(createHarness(fixture), {
@@ -1243,26 +1345,42 @@ async function testMixedPendingIoTerminalDecisionsStayFinal() {
 }
 
 async function testAgentFailFastModes() {
-  const modes = [
-    { value: true, expected: 'failed' },
-    { value: false, expected: 'completed' },
-    { value: [], expected: 'completed' },
-    { value: ['job_failed'], expected: 'completed' },
-    { value: ['agent_failed'], expected: 'failed' },
-  ]
+  for (const mode of [undefined, true, false, [], ['job_failed']]) {
+    const label = '队友模式 fail_fast=' + JSON.stringify(mode)
+    const agentServices = createMockAgentServices([
+      { id: 'session-1', name: 'lead', status: 'running' },
+      { id: 'worker', name: 'worker', status: 'running' },
+    ])
+    setTimeout(() => agentServices.setStatus('worker', 'idle'), 80)
+    const { result } = await runWaitUntil(createHarness(agentServices), {
+      conditions: [{ kind: 'agent', target: 'worker', until: 'inactive' }],
+      ...(mode === undefined ? {} : { fail_fast: mode }),
+      timeout_sec: 2,
+      poll_interval_sec: 0.25,
+      stall_after_sec: 0,
+    })
+    equal(result.status, 'completed', label + '：新版宿主只判断可观察的 inactive')
+    equal(result.conditions[0].state, 'satisfied', label + '：inactive 应满足条件')
+  }
+
   for (const until of ['inactive', 'failed']) {
-    for (const mode of modes) {
-      const label = '队友模式 until=' + until + ', fail_fast=' + JSON.stringify(mode.value)
-      const teams = createMockTeams([{ id: 'worker', name: 'worker', status: 'failed', diagnostics: ['mock failure'] }])
-      const { result } = await runWaitUntil(createHarness({ teams }), {
-        conditions: [{ kind: 'agent', target: 'worker', until }],
-        fail_fast: mode.value,
-        timeout_sec: 1,
-      })
-      equal(result.status, mode.expected, label + '：只执行明确启用的失败检测')
-      equal(result.conditions[0].state, mode.expected === 'failed' ? 'failed' : 'satisfied', label + '：条件状态与终态应一致')
-      if (mode.expected === 'failed') check(result.failure_reason.includes('worker'), label + '：失败原因应点名成员')
-    }
+    const label = '队友模式 until=' + until + ', fail_fast=["agent_failed"]'
+    const agentServices = createMockAgentServices([
+      { id: 'session-1', name: 'lead', status: 'running' },
+      { id: 'worker', name: 'worker', status: 'running' },
+    ])
+    const { result } = await runWaitUntil(createHarness(agentServices), {
+      conditions: [{ kind: 'agent', target: 'worker', until }],
+      fail_fast: ['agent_failed'],
+      timeout_sec: 1,
+      poll_interval_sec: 0.25,
+      stall_after_sec: 0,
+    })
+    equal(result.status, 'failed', label + '：应明确报告不支持')
+    equal(result.conditions[0].state, 'unsupported', label + '：条件状态应为 unsupported')
+    check(result.failure_reason.includes('不支持') &&
+      (until === 'failed' ? result.failure_reason.includes('until:"failed"') : result.failure_reason.includes('agent_failed')),
+    label + '：原因应说明对应的不支持项', result.failure_reason)
   }
 }
 
@@ -1600,9 +1718,11 @@ const cases = [
   testLogMatchesExisting,
   testLogMatchesNewContent,
   testAgentInactive,
-  testAgentFailed,
+  testAgentFailedIsUnsupported,
   testLogMatchPersistsUntilOtherConditionsComplete,
   testAgentChangesCanCompleteOnDifferentPolls,
+  testAgentUsesCurrentSubagentCatalog,
+  testAgentCatalogDiagnostic,
   testFileExistsIsResampledAfterOtherEvents,
   testPendingIoBoundaries,
   testMixedPendingIoJobFailure,

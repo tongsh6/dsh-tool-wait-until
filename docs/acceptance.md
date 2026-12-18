@@ -1,12 +1,51 @@
 # wait_until 验收记录
 
-> 当前记录日期：**2026-11-14（Asia/Shanghai）**。本文记录 **v1.2.0** 的本地验收，优化工作以 `160afe7` 为基础。包版本为 `1.2.0`；源码版本、测试通过和 npm 发布是不同事实，发布状态以对应 tag 工作流与 npm 实际记录为准。
+> 当前记录：**v1.4.0（2026-12-18，Asia/Shanghai）**。源码、测试通过、tag 与 npm 发布是不同事实，发布状态以对应工作流和 npm 实际记录为准。
 >
-> **v1.3.0（2026-11-19）**：在 `5902384`（v1.2.0）之上新增 `match: 'all' | 'any'`（默认 `all`），并修复首轮早期失败的条件快照不完整（真实环境复现：失败发生在工作目录解析前时，未参与判断的条件显示为 `conditions[N]` 占位）。另为「宿主未报告退出码」增加中性标注。mock 单测 51 个用例、820 条断言通过；下方 1.2.0 的验收记录保持不变。
+> **v1.4.0**：修复 `agent` 条件在 DSH 0.3.0-rc.4 上调用旧 `agentTeams.listMembers()` 立即失败的问题。新实现使用 `ctx.subagents.rootOf()` / `listDescendants()` 与 `ctx.agents.get(id).status`；`until:"failed"` 和 `agent_failed` 在不可观测失败的新宿主上明确返回 `unsupported`，默认 `fail_fast` 只保留 job 失败模式。
+>
+> **历史 v1.3.0（2026-11-19）**：在 `5902384`（v1.2.0）之上新增 `match: 'all' | 'any'`（默认 `all`），并修复首轮早期失败的条件快照不完整（真实环境复现：失败发生在工作目录解析前时，未参与判断的条件显示为 `conditions[N]` 占位）。另为「宿主未报告退出码」增加中性标注。当时记录的 mock 单测为 51 个用例、820 条断言通过；此条保留原文，当前工作树计数见 1.4.0 小节。
+>
+> 以下 1.2.0 章节保留为历史验收记录；其中的旧 agentTeams / agent_failed 语义不代表 v1.4.0 行为。
 
 [返回使用说明](../README.md) · [原生工具基线](baseline.md)
 
-## 1.2.0 当前验收
+## 1.4.0 当前验收
+
+| 检查 | 范围 | 已取得的证据 | 结论 |
+| --- | --- | --- | --- |
+| 完整单元回归 | 当前工作树，Node v22.22.2 | 50 个用例函数、847 条断言通过，0 失败，38816ms | 通过 |
+| 已安装宿主核心服务 | DSH 0.3.0-rc.4，Electron Node 24.22.3，Cordis 4.2.1 | 13 场景、99 断言、0 失败、8037ms，退出码 0 | 通过；边界见下 |
+| 真实 API 对照 | 运行中的 DSH 0.3.0-rc.4 服务契约与已安装源码 | `ctx.agentTeams` 只有任务方法；`ctx.subagents` 提供 `rootOf` / `listDescendants`；`ctx.agents.get(id).status` 为 `idle` / `running`；`list_agents` 把非 running 投影为 inactive | 修复依据与当前宿主一致 |
+| 故障复现 | 真实 `wait_until` 调用 | 修复前 agent 条件立即 `failed`：`无法读取团队成员：teams.listMembers is not a function`；job / file / log 条件在同环境通过 | 定位到 agent 适配层 |
+| 回归测试驱动 | 更新测试后、实现前 | 同一份 mock 单测由 26 条失败转为 0 失败；新增当前目录路径、实时状态、诊断分支与不支持语义断言 | 旧实现确实失败，新实现通过 |
+
+### 1.4.0 验证边界
+
+- `test/unit.mjs` 使用内存中的 Jobs、FS、subagents、agents 与注册上下文；它验证行为契约，不替代真实宿主或模型会话。
+- `test/host-smoke.mjs` 的 system prompt、tools、native registry、jobs、filesystem、sessionData、session projection、workingDirectory 为已安装的真实服务。agent 场景通过真实 Cordis Context 的 `ctx.provide('subagents' / 'agents', ...)` 注入**按 DSH 0.3.0-rc.4 源码契约编写的夹具**，验证插件选择新 API、等待 inactive、读取完整路径和处理 unsupported；它没有启动真实 subagent / Agent Teams 会话，也未验证 subagent 的持久化、owner 授权或真实模型结果。
+- 核心服务验证阶段未替换用户运行中的 Desktop profile（诊断时仍为 1.3.0），也未发布到 npm；独立验证直接导入工作树源码并装配已安装宿主核心服务。后续经用户明确授权，本机 Desktop profile 已切换到工作树版本，见下。
+- 声明的 `engines.dsh` 更新为 `>=0.3.0-rc.4 <0.4.0`，本次只在 0.3.0-rc.4 上验证；下方 0.2.2-rc.3 的 1.2.0 宿主记录是历史证据，未冒充 1.4.0 结果。
+
+```sh
+node test/unit.mjs
+ELECTRON_RUN_AS_NODE=1 "<DeepSeek Harness.exe>" --expose-internals \
+  test/host-smoke.mjs --runtime-root "<安装目录>/resources/app.asar/dsh"
+```
+
+### 1.4.0 本机 Desktop 安装实测（2026-12-18）
+
+用户明确要求“安装到本机 Desktop 看看效果”后，使用 `plugin_manager` 将本机 Desktop profile 从 registry `1.3.0` 切换到工作树 `1.4.0`。同名 bundle 不能直接覆盖，按 `nextStep` 先 `remove_bundle`（`application: applied`），再 `install_bundle` `link:D:/github/dsh-tool-wait-until`（`application: applied`）。profile 依赖改为该链接，`node_modules/dsh-tool-wait-until` Junction 指向工作树；加载的 `package.json` 为 `version: 1.4.0`、`engines.dsh: >=0.3.0-rc.4 <0.4.0`，`index.js` 与仓库指纹一致。
+
+安装没有修改 `cordis.patch.yml`，bundle 总数仍为 22；由于先移除后安装，`dsh-tool-wait-until` 按管理器的常规行为移到 bundle 列表末尾。没有提交、推送或发布。
+
+| 实测项 | 结果 |
+| --- | --- |
+| 实时重载 | 当前 Desktop 会话立即可见的 wait-until 提示词改为新文案（包含完整路径、`inactive` 与 `agent_failed` 限制） |
+| 真实 subagent 等待 | 启动子代理 `waitprobe` 后调用 `wait_until({conditions:[{kind:"agent",target:"waitprobe",until:"inactive"}], timeout_sec:120, stall_after_sec:60, poll_interval_sec:0.25})`，返回 `completed`、耗时 3.4s、detail `waitprobe=inactive`；`list_agents` 显示 `waitprobe [inactive]` |
+| 不支持语义 | 对同一成员调用 `until:"failed"`，1ms 返回 `failed`，条件状态为 `unsupported`；原因说明当前 DSH 不提供 failed 并建议 `inactive` |
+
+## 1.2.0 历史验收
 
 | 检查 | 范围 | 已取得的证据 | 结论 |
 | --- | --- | --- | --- |

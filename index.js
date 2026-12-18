@@ -5,10 +5,10 @@
  *
  * 设计要点：
  * - 事件驱动：订阅 `jobs.events`，后台作业 settle / 输出增长时立刻唤醒主循环，
- *   不依赖固定 sleep 轮询；文件、日志、队友条件在 poll_interval 上采样。
- * - 早期失败：作业非零退出、stderr/输出命中错误模式、队友 failed，在等待过程中
+ *   不依赖固定 sleep 轮询；文件、日志、子代理成员条件在 poll_interval 上采样。
+ * - 早期失败：作业非零退出、stderr/输出命中错误模式，在等待过程中
  *   就判定 failed，不必等条件满足，也不等到超时。
- * - 卡住检测：任一目标的进展信号（作业输出字节数、作业状态、队友状态、文件版本、
+ * - 卡住检测：任一目标的进展信号（作业输出字节数、作业状态、子代理成员状态、文件版本、
  *   日志大小）连续 stall_after_sec 秒没有变化，就返回 stalled，不等到 timeout。
  * - 统一结果：status / elapsed_ms / matched / failure_reason / output_tail，
  *   调用方凭一次返回即可决策，无需二次查询。
@@ -22,7 +22,7 @@ import { longestSleepSeconds } from './wait-guard.js'
 
 export const name = 'tool-wait-until'
 
-/** 激活所需的服务；fs / agentTeams 通过 ctx.get 可选访问。 */
+/** 激活所需的服务；fs / subagents / agents 通过 ctx.get 可选访问。 */
 export const inject = ['tools', 'jobs', 'workingDirectory']
 
 // ---------------------------------------------------------------------------
@@ -50,11 +50,12 @@ const MAX_TAIL_BYTES = 65536
 const LOG_WINDOW_BYTES = 65536
 
 const JOB_SETTLED = new Set(['completed', 'killed', 'failed'])
-const AGENT_INACTIVE = new Set(['inactive', 'failed'])
+const ROOT_AGENT_NAME = 'lead'
 const CONDITION_KINDS = new Set(['job', 'agent', 'file', 'log'])
 const MATCH_MODES = new Set(['all', 'any'])
 const SIMPLE_FAIL_FAST = new Set(['job_failed', 'job_killed', 'exit_code_nonzero', 'agent_failed'])
-const DEFAULT_FAIL_FAST = ['job_failed', 'job_killed', 'agent_failed']
+// 当前 DSH 不提供可观测的 agent failed；默认只启用真实的 job 状态。
+const DEFAULT_FAIL_FAST = ['job_failed', 'job_killed']
 
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
@@ -321,7 +322,7 @@ function normalizeFailFast(value) {
       continue
     }
     if (!SIMPLE_FAIL_FAST.has(entry)) {
-      throw new Error(`未知的 fail_fast 模式：${entry}。支持 job_failed / job_killed / exit_code_nonzero / agent_failed / stderr_matches:/re/ / output_matches:/re/`)
+      throw new Error(`未知的 fail_fast 模式：${entry}。支持 job_failed / job_killed / exit_code_nonzero / stderr_matches:/re/ / output_matches:/re/；agent_failed 仅保留迁移提示，在新版 DSH 的 agent 条件中返回不支持`)
     }
     simple.add(entry)
   }
@@ -466,18 +467,34 @@ function createJobProbe(ctx, condition, caller, failFast, tailBytes) {
   }
 }
 
-/** 队友条件：等待成员变为 inactive / failed，或出现状态变化。 */
+/** 当前 DSH 只在 live agent 上公开 running / idle；按 list_agents 的口径投射成 running / inactive。 */
+function agentTurnStatus(agents, id) {
+  return agents.get(id)?.status === 'running' ? 'running' : 'inactive'
+}
+
+function unsupportedAgentProbe(condition, message) {
+  return {
+    label: condition.label,
+    describe: () => describeCondition(condition),
+    async poll() {
+      return { unsupported: message }
+    },
+  }
+}
+
+/** 队友条件：通过当前 subagents 目录和 live agents 注册表观察成员，不依赖已移除的 agentTeams 名册。 */
 function createAgentProbe(ctx, condition, callerAgent, failFast) {
-  const teams = ctx.get('agentTeams')
   const describe = () => describeCondition(condition)
-  if (teams === undefined || callerAgent === undefined) {
-    return {
-      label: condition.label,
-      describe,
-      async poll() {
-        return { unsupported: '当前运行环境没有 Agent Teams 服务，agent 条件无法评估（请改用其它条件）' }
-      },
-    }
+  if (condition.until === 'failed') {
+    return unsupportedAgentProbe(condition, '当前 DSH 只公开子代理的 running / inactive 状态，不再提供 failed；agent 条件的 until:"failed" 不支持。请改用 until:"inactive"，并检查成员结果或日志。')
+  }
+  if (failFast.simple.has('agent_failed')) {
+    return unsupportedAgentProbe(condition, '当前 DSH 只公开子代理的 running / inactive 状态，无法区分任务失败；fail_fast 的 agent_failed 不支持。请从 fail_fast 中移除它，或仅等待 inactive 后检查结果或日志。')
+  }
+  const subagents = ctx.get('subagents')
+  const agents = ctx.get('agents')
+  if (subagents === undefined || agents === undefined || callerAgent === undefined) {
+    return unsupportedAgentProbe(condition, '当前运行环境没有 subagents / agents 服务（或缺少调用 Agent），agent 条件无法评估（请改用其它条件）')
   }
   let lastSignature
   let changed = false
@@ -485,34 +502,65 @@ function createAgentProbe(ctx, condition, callerAgent, failFast) {
     label: condition.label,
     describe,
     async poll() {
-      let members
+      let root
+      let entries
       try {
-        members = teams.listMembers(callerAgent)
+        root = subagents.rootOf(callerAgent)
       } catch (error) {
-        return { fatal: `无法读取团队成员：${describeError(error)}` }
+        return { fatal: `无法确定子代理树根：${describeError(error)}` }
       }
+      try {
+        entries = await subagents.listDescendants(root.id)
+      } catch (error) {
+        return { fatal: `无法读取子代理目录：${describeError(error)}` }
+      }
+      if (!Array.isArray(entries)) return { fatal: '无法读取子代理目录：宿主未返回数组' }
+
+      const members = [{ id: root.id, name: ROOT_AGENT_NAME, status: agentTurnStatus(agents, root.id) }]
+      const diagnostics = []
+      for (const entry of entries) {
+        if (entry === null || typeof entry !== 'object') continue
+        if (entry.kind === 'diagnostic') {
+          diagnostics.push({ name: entry.path ?? entry.id, reason: entry.reason })
+          continue
+        }
+        // 与 list_agents 一致：one-shot 与 external 成员不可作为可观察的协作成员。
+        if (entry.kind !== 'child' || entry.mode !== 'continuable') continue
+        members.push({ id: entry.id, name: entry.path ?? entry.id, status: agentTurnStatus(agents, entry.id) })
+      }
+
       const peers = members.filter((member) => member.id !== callerAgent.id)
-      const watched = condition.target === undefined ? peers : peers.filter((member) => member.name === condition.target)
+      const watched = condition.target === undefined
+        ? peers
+        : peers.filter((member) => member.name === condition.target)
+      const describedDiagnostics = diagnostics.map((diagnostic) => `${diagnostic.name}（${diagnostic.reason}）`).join('、')
       if (watched.length === 0) {
-        return { fatal: `团队中没有名为 ${String(condition.target)} 的成员` }
+        const targetDiagnostic = condition.target === undefined
+          ? undefined
+          : diagnostics.find((diagnostic) => diagnostic.name === condition.target)
+        if (targetDiagnostic !== undefined) {
+          return { fatal: `无法读取成员 ${targetDiagnostic.name} 的子代理目录：${targetDiagnostic.reason}` }
+        }
+        if (condition.target === undefined) {
+          if (diagnostics.length > 0) return { fatal: `无法完整读取子代理目录：${describedDiagnostics}` }
+          return { fatal: '子代理树中没有其他可等待的成员' }
+        }
+        const suffix = diagnostics.length > 0 ? `；另有不可读分支：${describedDiagnostics}` : ''
+        return { fatal: `子代理树中没有名为 ${String(condition.target)} 的成员（可先调用 list_agents 查看）${suffix}` }
       }
-      const signature = watched.map((member) => `${member.name}:${member.status}:${member.diagnostics.length}`).join('|')
+      if (condition.target === undefined && diagnostics.length > 0) {
+        return { fatal: `无法完整读取子代理目录：${describedDiagnostics}` }
+      }
+
+      const signature = watched.map((member) => `${member.id}:${member.status}`).join('|')
       const progressed = lastSignature !== undefined && signature !== lastSignature
       lastSignature = signature
       changed ||= progressed
-      const detail = watched
-        .map((member) => `${member.name}=${member.status}${member.diagnostics.length === 0 ? '' : `（diagnostics: ${member.diagnostics.join('; ')}）`}`)
-        .join(', ')
-      const failedMember = watched.find((member) => member.status === 'failed')
-      const anyFailed = failedMember !== undefined
-      let satisfied
-      if (condition.until === 'failed') satisfied = anyFailed
-      else if (condition.until === 'status_changed') satisfied = changed
-      else satisfied = watched.every((member) => AGENT_INACTIVE.has(member.status))
-      const fail = anyFailed && failFast.simple.has('agent_failed')
-        ? { reason: `队友 ${failedMember.name} 失败：${failedMember.diagnostics.join('; ') || '无 diagnostics'}`, tail: detail }
-        : undefined
-      return { satisfied, progress: progressed, detail, fail }
+      const detail = watched.map((member) => `${member.name}=${member.status}`).join(', ')
+      const satisfied = condition.until === 'status_changed'
+        ? changed
+        : watched.every((member) => member.status === 'inactive')
+      return { satisfied, progress: progressed, detail }
     },
   }
 }
@@ -983,14 +1031,14 @@ const CONDITION_SCHEMA = {
     kind: {
       type: 'string',
       enum: ['job', 'agent', 'file', 'log'],
-      description: '条件类型。job=后台作业；agent=团队成员；file=文件；log=日志文件正则匹配。',
+      description: '条件类型。job=后台作业；agent=子代理树成员（list_agents 可见的 continuable 成员）；file=文件；log=日志文件正则匹配。',
     },
     id: { type: 'string', description: 'kind=job：job_output/job_list 返回的作业 id。' },
-    target: { type: 'string', description: 'kind=agent：成员名字（spawn_teammate/list_agents 的名字）；省略表示该会话中任意其他成员。' },
+    target: { type: 'string', description: 'kind=agent：成员名字（list_agents 列出的完整路径，如 reviewer/checker）；省略表示当前树中除调用方以外的 continuable 成员。' },
     path: { type: 'string', description: 'kind=file/log：文件路径，相对路径按会话工作目录解析。' },
     until: {
       type: 'string',
-      description: '完成条件。job：settled（默认，结束即可，含失败）/ failed（仅失败），fail_fast 命中时优先返回 failed；agent：inactive（默认，全部空闲）/ failed（失败）/ status_changed（观察到任意状态变化，本次调用内保留）；file：exists（默认，当前存在）/ changed（当前存在且版本不同于首次观察，初始缺失后出现也算）；log：matches（默认，必须配 matches，命中事件在本次调用内保留）。',
+      description: '完成条件。job：settled（默认，结束即可，含失败）/ failed（仅失败），fail_fast 命中时优先返回 failed；agent：inactive（默认，全部不再运行）/ status_changed（观察到任意状态变化，本次调用内保留），当前 DSH 不再提供 failed，传入时会明确返回不支持；file：exists（默认，当前存在）/ changed（当前存在且版本不同于首次观察，初始缺失后出现也算）；log：matches（默认，必须配 matches，命中事件在本次调用内保留）。',
     },
     matches: { type: 'string', description: 'kind=log：正则表达式，支持 /pattern/flags 或裸正则；匹配日志新增内容或尾部窗口。' },
   },
@@ -1016,11 +1064,11 @@ const WAIT_UNTIL_PARAMETERS = {
         { type: 'boolean' },
         { type: 'array', items: { type: 'string' } },
       ],
-      description: '早期失败检测。true（默认）= job_failed + job_killed + agent_failed；false 或 [] 关闭；模式数组只启用列出的项：job_failed / job_killed / exit_code_nonzero / agent_failed / stderr_matches:/error|failed|Traceback/ / output_matches:/EXIT=[1-9]/。job_failed 使用真实作业状态/退出码，不推断输出文本；exit_code_nonzero 优先使用真实退出码，仅在缺失时识别完整行 EXIT=N 的非零标记。观察错误另行报告。',
+      description: '早期失败检测。true（默认）= job_failed + job_killed；false 或 [] 关闭；模式数组只启用列出的项：job_failed / job_killed / exit_code_nonzero / stderr_matches:/error|failed|Traceback/ / output_matches:/EXIT=[1-9]/。job_failed 使用真实作业状态/退出码，不推断输出文本；exit_code_nonzero 优先使用真实退出码，仅在缺失时识别完整行 EXIT=N 的非零标记。当前 DSH 不再提供子代理 failed 状态，agent 条件中的 agent_failed 会明确返回不支持。观察错误另行报告。',
     },
     stall_after_sec: {
       type: 'number',
-      description: `整组无进展判定：任一目标的进展信号会重置整组计时；连续这么多秒未观察到作业输出/状态、队友状态、文件版本或日志变化就返回 stalled，不据此认定进程卡死。未显式指定时：含 job 条件默认 ${DEFAULT_JOB_STALL_SEC} 秒，其它调用关闭；显式传 0 关闭。`,
+      description: `整组无进展判定：任一目标的进展信号会重置整组计时；连续这么多秒未观察到作业输出/状态、子代理成员状态、文件版本或日志变化就返回 stalled，不据此认定进程卡死。未显式指定时：含 job 条件默认 ${DEFAULT_JOB_STALL_SEC} 秒，其它调用关闭；显式传 0 关闭。`,
     },
     timeout_sec: {
       type: 'number',
@@ -1106,7 +1154,7 @@ const WAIT_UNTIL_USAGE_HINT = `wait_until 用法（全部条件满足、命中 f
   wait_until({conditions:[{kind:"file",path:"<path>",until:"exists"}]})                  // 等文件出现
   wait_until({conditions:[{kind:"file",path:"<path>",until:"changed"}], timeout_sec:900, stall_after_sec:120})  // 等文件相对首次观察发生变化，无可观察进展时提前返回
   wait_until({conditions:[{kind:"log",path:"<path>",matches:"/DONE|EXIT=0/"}]})          // 等日志关键字
-  wait_until({conditions:[{kind:"agent",target:"<name>",until:"inactive"}], timeout_sec:600, stall_after_sec:120})  // 等队友
+  wait_until({conditions:[{kind:"agent",target:"<name>",until:"inactive"}], timeout_sec:600, stall_after_sec:120})  // 等子代理成员空闲
   wait_until({conditions:[...], match:"any"})                                            // 任一条件满足即返回（竞速/多源）`
 
 /**
@@ -1153,13 +1201,14 @@ ${WAIT_UNTIL_USAGE_HINT}`
 
 /** 进入模型系统提示词的等待纪律，放在 jobs 工具说明之后。 */
 const WAIT_UNTIL_POLICY = `# 等待纪律
-需要等待后台作业、队友、文件或日志时，不要用 sleep 空等或反复轮询：
+需要等待后台作业、子代理成员、文件或日志时，不要用 sleep 空等或反复轮询：
 - bash 中前台 sleep 达到 ${SLEEP_DENY_SEC} 秒会被拒绝；job_output / wait_agent 单次等待超过 ${LONG_WAIT_DENY_MS / 1000} 秒也会被拒绝。
 - 不要在 job_output 上反复轮询（尤其是不带 wait 的短调用）：每次轮询都占一个步骤，也拿不到失败判定。等待作业用 wait_until；要看日志时用 job_output 读一次即可。
 - 改用 wait_until：全部条件满足、命中 fail_fast 或整组连续无进展时提前返回 status / elapsed / conditions / failure_reason / output_tail。completed 代表等待条件满足，不等同于目标执行成功。
 - timeout_sec 是本次等待的总预算：含作业条件默认 ${DEFAULT_JOB_TIMEOUT_SEC} 秒，其它调用默认 ${DEFAULT_TIMEOUT_SEC} 秒；未返回的底层 I/O 也受等待预算约束。
 - 普通 timeout 会给出 suggested_timeout_sec，可按建议值重试，不要 60→90 小步递增；有观察错误时先按 conditions / hint 排查。
 - 含作业条件未指定 stall_after_sec 时默认 ${DEFAULT_JOB_STALL_SEC} 秒；任一目标有进展都会重置整组计时。stalled 只代表未观察到进展；agent 条件建议显式设 120 秒以内。
+- agent 条件的 target 使用 list_agents 列出的完整路径，只观察 continuable 成员；inactive 不代表任务成功，需另查成员结果或日志，当前宿主不提供 agent_failed 检测。
 - cancelled 仅结束本次等待，不停止目标或底层 I/O。
 ${WAIT_UNTIL_USAGE_HINT}
 长等待用 timeout_sec + stall_after_sec 分段，而不是一次设 30 分钟。`
@@ -1189,7 +1238,7 @@ export function apply(ctx) {
   // 第三层：替代原语本身——事件驱动的等待。
   ctx.tools.register({
     name: 'wait_until',
-    description: '事件驱动的等待：全部条件满足、命中早期失败或整组无可观察进展时提前返回。适用于后台作业（job_output 的 id）、团队成员、文件出现/变化、日志正则命中。返回统一的 status（completed/failed/stalled/timeout/cancelled）、elapsed、conditions、failure_reason、output_tail；completed 表示条件满足，不保证目标执行成功。取消只结束本次等待。作业事件会立即唤醒，不受 poll_interval_sec 限制。match 默认 all（全部满足才返回）；match:"any" 时任一条件满足即返回，其余条件的状态仍在 conditions 中。',
+    description: '事件驱动的等待：全部条件满足、命中早期失败或整组无可观察进展时提前返回。适用于后台作业（job_output 的 id）、子代理树成员（list_agents 的完整路径）、文件出现/变化、日志正则命中。返回统一的 status（completed/failed/stalled/timeout/cancelled）、elapsed、conditions、failure_reason、output_tail；completed 表示条件满足，不保证目标执行成功。取消只结束本次等待。作业事件会立即唤醒，不受 poll_interval_sec 限制。match 默认 all（全部满足才返回）；match:"any" 时任一条件满足即返回，其余条件的状态仍在 conditions 中。',
     parameters: WAIT_UNTIL_PARAMETERS,
     output: {
       schema: WAIT_UNTIL_RESULT_SCHEMA,
